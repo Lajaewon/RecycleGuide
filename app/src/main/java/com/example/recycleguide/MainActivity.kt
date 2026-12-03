@@ -36,6 +36,10 @@ class MainActivity : AppCompatActivity() {
                     replaceFragment(HomeFragment())
                     true
                 }
+                R.id.nav_history -> {
+                    replaceFragment(AiFragment())
+                    true
+                }
                 else -> false
             }
         }
@@ -48,4 +52,3 @@ class MainActivity : AppCompatActivity() {
             .commit()
     }
 }
-
