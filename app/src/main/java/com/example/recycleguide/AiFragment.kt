@@ -31,7 +31,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
-private const val CHAT_URL = "http://172.17.221.96:8000/api/chat"
+private const val CHAT_URL = "http://192.168.22.181:8000/api/chat"
 
 private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
 

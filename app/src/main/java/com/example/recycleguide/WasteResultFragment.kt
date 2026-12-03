@@ -98,6 +98,15 @@ class WasteResultFragment : Fragment() {
     private val objectQuestionInputs =
         mutableListOf<ObjectQuestionInput>()
 
+    // 객체별 사용자의 입력 상태 저장
+    private val savedObjectAnswers =
+        mutableMapOf<Int, Pair<Int, Int>>()
+
+    // 객체별 사용자의 입력 상태 보존
+// 첫 번째 값: 오염 여부 RadioButton ID
+// 두 번째 값: 내용물 잔여 여부 RadioButton ID
+
+
     // 현재 펼쳐진 객체의 인덱스
     private var expandedObjectIndex: Int? = null
 
@@ -543,6 +552,8 @@ class WasteResultFragment : Fragment() {
         container: LinearLayout
     ) {
 
+
+
         // 기존 목록 초기화
         container.removeAllViews()
 
@@ -720,6 +731,23 @@ class WasteResultFragment : Fragment() {
             }
 
 
+
+            // 14. 이전에 입력했던 객체 상태 복원
+            savedObjectAnswers[index]?.let { savedAnswers ->
+
+                val contaminationId = savedAnswers.first
+                val remainingId = savedAnswers.second
+
+                if (contaminationId != View.NO_ID) {
+                    contaminationGroup.check(contaminationId)
+                }
+
+                if (remainingId != View.NO_ID) {
+                    remainingGroup.check(remainingId)
+                }
+            }
+
+
             // 14. 최종 목록에 추가
             container.addView(itemView)
 
@@ -804,6 +832,14 @@ class WasteResultFragment : Fragment() {
     private fun updateObjectStatus(
         input: ObjectQuestionInput
     ) {
+
+
+
+        // 현재 객체의 선택 상태 저장
+        savedObjectAnswers[input.predictionIndex] = Pair(
+            input.contaminationGroup.checkedRadioButtonId,
+            input.remainingGroup.checkedRadioButtonId
+        )
 
         val contaminationAnswered =
             input.contaminationGroup.checkedRadioButtonId != -1
@@ -1065,133 +1101,32 @@ class WasteResultFragment : Fragment() {
         // 7. FastAPI 서버에 실제 요청
         // ==========================================
 
-        RetrofitClient.api.generateGuide(request)
 
-            .enqueue(object : Callback<WasteGuideResponse> {
+        // ==========================================
+        // 7. 요청 데이터를 JSON으로 변환
+        // ==========================================
 
-                override fun onResponse(
-                    call: Call<WasteGuideResponse>,
-                    response: Response<WasteGuideResponse>
-                ) {
+        val requestJson = Gson().toJson(request)
 
-                    if (!isAdded || view == null) return
-
-                    if (response.isSuccessful) {
-
-                        val result = response.body()
-
-                        if (
-                            result != null &&
-                            result.success &&
-                            !result.objects.isNullOrEmpty()
-                        ) {
-
-                            // ======================================
-                            // 1. 전체 Gemini 응답 JSON으로 변환
-                            // ======================================
-
-                            val responseJson = Gson().toJson(result)
-
-                            Log.d(
-                                TAG,
-                                "Gemini 안내 생성 성공"
-                            )
-
-                            Log.d(
-                                TAG,
-                                "객체별 안내문 개수: ${result.objects.size}"
-                            )
-
-                            // ======================================
-                            // 2. 객체별 응답 확인
-                            // ======================================
-
-                            result.objects.forEach { guide ->
-
-                                Log.d(
-                                    TAG,
-                                    "객체 ${guide.predictionIndex + 1}: ${guide.wasteType}"
-                                )
-                                Log.d(
-                                    TAG,
-                                    "Gemini 자연어 답변: ${guide.answer}"
-                                )
-                            }
-
-                            // ======================================
-                            // 3. RegionInfoFragment로 화면 이동
-                            // ======================================
-
-                            parentFragmentManager.beginTransaction()
-                                .setReorderingAllowed(true)
-                                .replace(
-                                    R.id.fragment_container,
-                                    RegionInfoFragment.newInstance(responseJson)
-                                )
-                                .addToBackStack("region_info")
-                                .commit()
-
-                        } else {
-
-                            // 서버 처리 실패 또는 객체별 응답 누락
-                            nextButton.isEnabled = true
-
-                            Log.e(
-                                TAG,
-                                "가이드 응답이 비어 있거나 처리에 실패했습니다."
-                            )
-
-                            Toast.makeText(
-                                requireContext(),
-                                result?.message ?: "분리배출 안내 생성에 실패했습니다.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-
-                    } else {
-
-                        // HTTP 오류
-                        nextButton.isEnabled = true
-
-                        val errorBody =
-                            response.errorBody()?.string()
-
-                        Log.e(
-                            TAG,
-                            "HTTP 오류: ${response.code()}, $errorBody"
-                        )
-
-                        Toast.makeText(
-                            requireContext(),
-                            "서버 요청 실패 (${response.code()})",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
+        Log.d(TAG, "가이드 요청 데이터 JSON 변환 완료")
+        Log.d(TAG, "GuideLoadingFragment 이동 시작")
 
 
-                override fun onFailure(
-                    call: Call<WasteGuideResponse>,
-                    t: Throwable
-                ) {
+        // ==========================================
+        // 8. GuideLoadingFragment로 이동
+        // ==========================================
 
-                    if (!isAdded || view == null) return
+        parentFragmentManager.beginTransaction()
+            .setReorderingAllowed(true)
+            .replace(
+                R.id.fragment_container,
+                GuideLoadingFragment.newInstance(requestJson)
+            )
+            .addToBackStack("guide_loading")
+            .commit()
 
-                    nextButton.isEnabled = true
 
-                    Log.e(
-                        TAG,
-                        "가이드 서버 통신 실패",
-                        t
-                    )
 
-                    Toast.makeText(
-                        requireContext(),
-                        "네트워크 오류로 분리배출 안내를 불러오지 못했습니다.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            })
     }
 
     override fun onDestroyView() {
