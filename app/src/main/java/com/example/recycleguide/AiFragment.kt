@@ -1,5 +1,6 @@
 package com.example.recycleguide
 
+import android.content.ContentResolver
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -16,22 +17,33 @@ import android.widget.Toast
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
+
+private const val CHAT_URL = "http://172.17.221.96:8000/api/chat"
+
+private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 class AiFragment : Fragment(R.layout.fragment_ai) {
 
-    // 홈 탭을 갔다 와도, 같은 Activity 안에서는 대화 내용을 유지합니다.
     private val chatState: AiChatViewModel by lazy {
         ViewModelProvider(requireActivity())[AiChatViewModel::class.java]
     }
 
-    // 사진 선택기에서 고른 사진의 Uri를 받습니다.
     private val photoPicker = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        // 사진 선택을 취소하면 기존 첨부 사진을 그대로 둡니다.
         if (uri != null) {
             chatState.selectedPhoto = uri
             view?.let { updatePhotoPreview(it) }
@@ -42,18 +54,13 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
         super.onViewCreated(view, savedInstanceState)
 
         val attachButton = view.findViewById<View>(R.id.btn_attach_photo)
-        val sendButton = view.findViewById<View>(R.id.btn_send)
+        val removeButton = view.findViewById<View>(R.id.btn_remove_photo)
+        val sendButton = view.findViewById<TextView>(R.id.btn_send)
         val messageInput = view.findViewById<EditText>(R.id.edit_message)
         val chatMessages = view.findViewById<LinearLayout>(R.id.chat_messages)
         val chatScroll = view.findViewById<ScrollView>(R.id.chat_scroll)
 
-        // 화면이 다시 열리면 기존 말풍선과 첨부 미리보기를 표시합니다.
-        chatState.messages.forEach { addUserBubble(chatMessages, it) }
         updatePhotoPreview(view)
-
-        if (chatState.messages.isNotEmpty()) {
-            scrollToLatest(chatScroll, chatMessages)
-        }
 
         attachButton.setOnClickListener {
             photoPicker.launch(
@@ -61,13 +68,10 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
             )
         }
 
-        val removePhotoButton = view.findViewById<View>(R.id.btn_remove_photo)
-
-        removePhotoButton.setOnClickListener {
+        removeButton.setOnClickListener {
             chatState.selectedPhoto = null
             updatePhotoPreview(view)
         }
-
 
         sendButton.setOnClickListener {
             val question = messageInput.text.toString().trim()
@@ -82,16 +86,32 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
                 return@setOnClickListener
             }
 
-            val message = AiChatMessage(text = question, photoUri = photo)
-            chatState.messages.add(message)
-            addUserBubble(chatMessages, message)
-
-            // 서버 연결 단계에서 message.text와 message.photoUri를 사용합니다.
+            chatState.send(
+                requireContext().applicationContext.contentResolver,
+                question,
+                photo
+            )
 
             messageInput.text.clear()
-            chatState.selectedPhoto = null
             updatePhotoPreview(view)
-            scrollToLatest(chatScroll, chatMessages)
+        }
+
+        // XML에 있던 첫 안내 말풍선은 그대로 두고, 새 메시지만 추가합니다.
+        var shownCount = 0
+
+        chatState.ui.observe(viewLifecycleOwner) { state ->
+            sendButton.isEnabled = !state.isSending
+            sendButton.text = if (state.isSending) "대기" else "전송"
+
+            val newMessages = state.messages.drop(shownCount)
+            newMessages.forEach { addBubble(chatMessages, it) }
+            shownCount = state.messages.size
+
+            if (newMessages.isNotEmpty()) {
+                chatScroll.post {
+                    chatScroll.smoothScrollTo(0, chatMessages.bottom)
+                }
+            }
         }
     }
 
@@ -104,17 +124,24 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
         preview.visibility = if (photo == null) View.GONE else View.VISIBLE
     }
 
-    private fun addUserBubble(container: LinearLayout, message: AiChatMessage) {
+    private fun addBubble(container: LinearLayout, message: AiChatMessage) {
+        val isUser = message.kind == ChatMessageKind.USER
+
         val bubble = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                gravity = Gravity.END
+                gravity = if (isUser) Gravity.END else Gravity.START
                 topMargin = dp(10)
-                marginStart = dp(32)
+                if (isUser) marginStart = dp(32) else marginEnd = dp(32)
             }
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D9F0E2"))
+                val color = when (message.kind) {
+                    ChatMessageKind.USER -> "#D9F0E2"
+                    ChatMessageKind.AI -> "#FFFFFF"
+                    ChatMessageKind.ERROR -> "#FFF1E5"
+                }
+                setColor(Color.parseColor(color))
                 cornerRadius = dp(16).toFloat()
             }
         }
@@ -122,18 +149,15 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
         message.photoUri?.let { uri ->
             val photoView = ImageView(requireContext()).apply {
                 layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)
-
                 adjustViewBounds = true
                 maxWidth = dp(240)
                 maxHeight = dp(300)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-
                 contentDescription = "내가 첨부한 사진"
                 setImageURI(uri)
             }
             bubble.addView(photoView)
         }
-
 
         if (message.text.isNotEmpty()) {
             val textView = TextView(requireContext()).apply {
@@ -142,7 +166,7 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
                 }
                 text = message.text
                 textSize = 15f
-                maxWidth = dp(240)
+                maxWidth = dp(260)
                 setTextColor(Color.parseColor("#18372B"))
             }
             bubble.addView(textView)
@@ -151,23 +175,192 @@ class AiFragment : Fragment(R.layout.fragment_ai) {
         container.addView(bubble)
     }
 
-    private fun scrollToLatest(scroll: ScrollView, messages: LinearLayout) {
-        scroll.post {
-            scroll.smoothScrollTo(0, messages.bottom)
-        }
-    }
-
-    private fun dp(value: Int): Int {
-        return (value * resources.displayMetrics.density).roundToInt()
-    }
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).roundToInt()
 }
+
+enum class ChatMessageKind { USER, AI, ERROR }
 
 data class AiChatMessage(
     val text: String,
-    val photoUri: Uri?
+    val photoUri: Uri? = null,
+    val kind: ChatMessageKind = ChatMessageKind.USER
+)
+
+data class AiChatUiState(
+    val messages: List<AiChatMessage> = emptyList(),
+    val isSending: Boolean = false
 )
 
 class AiChatViewModel : ViewModel() {
-    val messages = mutableListOf<AiChatMessage>()
+
+    private val worker = Executors.newSingleThreadExecutor()
+    private val _ui = MutableLiveData(AiChatUiState())
+    val ui: LiveData<AiChatUiState> = _ui
+
     var selectedPhoto: Uri? = null
+
+    fun send(resolver: ContentResolver, question: String, photo: Uri?) {
+        val current = _ui.value ?: AiChatUiState()
+        if (current.isSending || (question.isBlank() && photo == null)) return
+
+        val messages = current.messages + AiChatMessage(question, photo)
+        selectedPhoto = null
+        _ui.value = AiChatUiState(messages, isSending = true)
+
+        // 사진 파일 읽기와 서버 통신은 화면을 그리는 스레드 밖에서 합니다.
+        worker.execute {
+            val reply = try {
+                AiChatMessage(
+                    text = requestChat(resolver, question, photo),
+                    kind = ChatMessageKind.AI
+                )
+            } catch (e: ChatRequestException) {
+                errorMessage(e.message ?: "서버 요청에 실패했어요.")
+            } catch (e: JSONException) {
+                errorMessage("서버 응답을 읽을 수 없어요.")
+            } catch (e: SecurityException) {
+                errorMessage("사진이나 네트워크에 접근할 수 없어요.")
+            } catch (e: IOException) {
+                errorMessage("서버에 연결하지 못했거나 응답 시간이 초과됐어요.")
+            }
+
+            _ui.postValue(AiChatUiState(messages + reply))
+        }
+    }
+
+    private fun errorMessage(message: String) =
+        AiChatMessage("전송 실패: $message", kind = ChatMessageKind.ERROR)
+
+    override fun onCleared() {
+        worker.shutdownNow()
+        super.onCleared()
+    }
+}
+
+private class ChatRequestException(message: String) : Exception(message)
+
+private fun requestChat(
+    resolver: ContentResolver,
+    question: String,
+    photo: Uri?
+): String {
+    val boundary = UUID.randomUUID().toString()
+
+    val questionPart = if (question.isBlank()) {
+        byteArrayOf()
+    } else {
+        ("--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"question\"\r\n" +
+                "Content-Type: text/plain; charset=UTF-8\r\n\r\n" +
+                "$question\r\n").toByteArray(Charsets.UTF_8)
+    }
+
+    var imageHeader = byteArrayOf()
+    var imageBytes = byteArrayOf()
+    val lineBreak = "\r\n".toByteArray(Charsets.UTF_8)
+
+    if (photo != null) {
+        val mimeType = resolver.getType(photo)
+        val extension = when (mimeType) {
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            else -> throw ChatRequestException("JPG, PNG, WebP 사진만 보낼 수 있어요.")
+        }
+
+        imageBytes = readImage(resolver, photo)
+
+        imageHeader = (
+                "--$boundary\r\n" +
+                        "Content-Disposition: form-data; name=\"image\"; " +
+                        "filename=\"photo.$extension\"\r\n" +
+                        "Content-Type: $mimeType\r\n\r\n"
+                ).toByteArray(Charsets.UTF_8)
+    }
+
+    val closing = "--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+
+    val connection = URL(CHAT_URL).openConnection() as HttpURLConnection
+
+    try {
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 60_000
+        connection.doOutput = true
+        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty(
+            "Content-Type",
+            "multipart/form-data; boundary=$boundary"
+        )
+
+        val imagePartSize = if (photo == null) {
+            0
+        } else {
+            imageHeader.size + imageBytes.size + lineBreak.size
+        }
+
+        connection.setFixedLengthStreamingMode(
+            questionPart.size + imagePartSize + closing.size
+        )
+
+        connection.outputStream.use { output ->
+            output.write(questionPart)
+            if (photo != null) {
+                output.write(imageHeader)
+                output.write(imageBytes)
+                output.write(lineBreak)
+            }
+            output.write(closing)
+        }
+
+        when (val status = connection.responseCode) {
+            200 -> {
+                val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use {
+                    it.readText()
+                }
+                val answer = (JSONObject(body).opt("answer") as? String)?.trim()
+
+                if (answer.isNullOrEmpty()) {
+                    throw ChatRequestException("서버가 빈 답변을 보냈어요.")
+                }
+
+                return answer
+            }
+            400 -> throw ChatRequestException("질문이나 사진을 확인해 주세요.")
+            413 -> throw ChatRequestException("사진은 10MiB 이하여야 해요.")
+            415 -> throw ChatRequestException("JPG, PNG, WebP 사진만 보낼 수 있어요.")
+            502, 503 -> throw ChatRequestException("AI 서비스에 문제가 있어요. 잠시 뒤 다시 보내 주세요.")
+            else -> throw ChatRequestException("서버 요청에 실패했어요. (HTTP $status)")
+        }
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun readImage(resolver: ContentResolver, uri: Uri): ByteArray {
+    val input = resolver.openInputStream(uri)
+        ?: throw ChatRequestException("선택한 사진을 열 수 없어요.")
+
+    return input.use { stream ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+
+        while (true) {
+            val count = stream.read(buffer)
+            if (count == -1) break
+
+            if (output.size() + count > MAX_IMAGE_BYTES) {
+                throw ChatRequestException("사진은 10MiB 이하여야 해요.")
+            }
+
+            output.write(buffer, 0, count)
+        }
+
+        if (output.size() == 0) {
+            throw ChatRequestException("선택한 사진이 비어 있어요.")
+        }
+
+        output.toByteArray()
+    }
 }
